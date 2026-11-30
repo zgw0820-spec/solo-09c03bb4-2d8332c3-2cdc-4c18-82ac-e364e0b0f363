@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>上联故障演示网管 · gNMI ON_CHANGE</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --line: #334155; --text: #e2e8f0;
+    --muted: #94a3b8; --up: #22c55e; --down: #ef4444;
+    --warn: #f59e0b; --info: #38bdf8; --stale: #a855f7;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+         background: var(--bg); color: var(--text); }
+  header { padding: 16px 24px; border-bottom: 1px solid var(--line);
+           display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+  header h1 { margin: 0; font-size: 20px; }
+  header .sub { color: var(--muted); font-size: 13px; }
+  main { padding: 20px 24px; display: grid; gap: 20px; }
+  h2 { font-size: 15px; margin: 0 0 12px; color: var(--muted); font-weight: 600; }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  .dev-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+  .dev-name { font-weight: 700; font-size: 16px; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px;
+           border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .badge.up { color: #052e16; background: var(--up); border-color: var(--up); font-weight: 700; }
+  .badge.down { color: #fff; background: var(--down); border-color: var(--down); font-weight: 700; }
+  .badge.conn-connected { color: #052e16; background: var(--up); border-color: var(--up); }
+  .badge.conn-connecting { color: #451a03; background: var(--warn); border-color: var(--warn); }
+  .badge.conn-disconnected { color: #fff; background: var(--down); border-color: var(--down); }
+  .badge.sync-synchronized { color: #082f49; background: var(--info); border-color: var(--info); }
+  .badge.sync-syncing { color: #451a03; background: var(--warn); border-color: var(--warn); }
+  .badge.stale { color: #fff; background: var(--stale); border-color: var(--stale); }
+  .meta { font-size: 12px; color: var(--muted); margin: 4px 0 10px; }
+  .btns { display: flex; gap: 8px; flex-wrap: wrap; }
+  button { background: #334155; color: var(--text); border: 1px solid #475569; border-radius: 6px;
+           padding: 6px 12px; font-size: 13px; cursor: pointer; }
+  button:hover { background: #475569; }
+  button.danger { background: #7f1d1d; border-color: #991b1b; }
+  button.danger:hover { background: #991b1b; }
+  button.warn { background: #78350f; border-color: #92400e; }
+  button.warn:hover { background: #92400e; }
+  button.primary { background: #1d4ed8; border-color: #2563eb; }
+  button.primary:hover { background: #2563eb; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  tr.stale-row td { background: rgba(168, 85, 247, .12); }
+  .port-actions { display: flex; gap: 6px; }
+  .port-actions button { padding: 3px 10px; font-size: 12px; }
+  .alarm-open { color: var(--down); font-weight: 700; }
+  .alarm-cleared { color: var(--up); font-weight: 700; }
+  #events { max-height: 260px; overflow-y: auto; font-family: ui-monospace, monospace;
+            font-size: 12px; line-height: 1.7; }
+  .ev-ERROR { color: #f87171; } .ev-WARN { color: #fbbf24; }
+  .ev-INFO { color: #7dd3fc; }
+  .legend { color: var(--muted); font-size: 12px; margin-top: 8px; }
+  #conn-dot { position: fixed; right: 16px; top: 16px; font-size: 12px; color: var(--muted); }
+  #conn-dot.ok { color: var(--up); } #conn-dot.bad { color: var(--down); }
+</style>
+</head>
+<body>
+<header>
+  <h1>上联故障演示网管</h1>
+  <span class="sub">gNMI STREAM / ON_CHANGE 订阅 OpenConfig
+    <code>interfaces/interface/state/oper-status</code> · 断流 / 重连 / 同步中断全流程</span>
+  <span id="conn-dot">SSE 未连接</span>
+</header>
+
+<main>
+  <section>
+    <h2>设备状态与故障注入</h2>
+    <div id="devices" class="grid2"></div>
+  </section>
+
+  <section>
+    <h2>端口表（紫色行 = 待确认 stale 数据，来自断流前的旧快照）</h2>
+    <div class="card">
+      <table>
+        <thead><tr><th>设备</th><th>端口</th><th>oper-status</th><th>变更时间 (UTC)</th><th>数据状态</th><th>操作</th></tr></thead>
+        <tbody id="ports"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>告警（DOWN 开 / UP 结清，待确认告警带紫色标记）</h2>
+    <div class="card">
+      <table>
+        <thead><tr><th>告警 ID</th><th>设备</th><th>端口</th><th>状态</th><th>开启时间</th>
+          <th>结清时间</th><th>结清原因 / 备注</th><th>数据状态</th></tr></thead>
+        <tbody id="alarms"></tbody>
+      </table>
+      <div class="legend">
+        RECOVERED = 端口恢复 UP 结清；REMOVED = 同步快照中端口缺失，按端口移除结清；
+        “恢复时间未知” = 断流期间恢复，快照只能确认当前为 UP。
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>事件日志</h2>
+    <div class="card"><div id="events"></div></div>
+  </section>
+</main>
+
+<script>
+const $ = (sel) => document.querySelector(sel);
+
+async function api(path, opts = {}) {
+  const resp = await fetch(path, {
+    headers: { "Content-Type": "application/json" }, ...opts,
+  });
+  if (!resp.ok) {
+    const detail = (await resp.json().catch(() => ({}))).detail || resp.statusText;
+    alert("操作失败：" + detail);
+    return null;
+  }
+  return resp.json();
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g,
+    c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+function fmtTs(ts) { return ts ? esc(ts.replace("T", " ").replace("+00:00", "Z")) : "—"; }
+
+function renderDevices(devices) {
+  $("#devices").innerHTML = devices.map(d => {
+    const offline = d.conn === "DISCONNECTED";
+    const syncing = d.sync === "SYNCING";
+    return `
+    <div class="card">
+      <div class="dev-head">
+        <span class="dev-name">${esc(d.name)}</span>
+        <span class="badge conn-${esc(d.conn.toLowerCase())}">${esc(d.conn)}</span>
+        <span class="badge sync-${esc(d.sync.toLowerCase())}">${esc(d.sync)}</span>
+        ${d.stale ? '<span class="badge stale">待确认 stale</span>' : ""}
+      </div>
+      <div class="meta">gNMI：${esc(d.gnmi_address)} · 第 ${d.attempts} 次尝试 ·
+        状态更新于 ${fmtTs(d.state_since)}${d.last_error ? "<br>最后错误：" + esc(d.last_error) : ""}
+      </div>
+      <div class="btns">
+        <button class="danger" onclick="api('/api/devices/${d.id}/disconnect',{method:'POST'})">制造断流</button>
+        <button class="primary" onclick="api('/api/devices/${d.id}/reconnect',{method:'POST'})">立即重连</button>
+        <button class="warn" onclick="api('/api/devices/${d.id}/arm-mid-sync-break',{method:'POST'})">
+          模拟同步中途再次断开</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function renderPorts(ports) {
+  $("#ports").innerHTML = ports.map(p => `
+    <tr class="${p.stale ? "stale-row" : ""}">
+      <td>${esc(p.device_id)}</td>
+      <td>${esc(p.name)}</td>
+      <td><span class="badge ${p.oper_status.toLowerCase()}">${esc(p.oper_status)}</span></td>
+      <td>${fmtTs(p.changed_at)}</td>
+      <td>${p.stale ? '<span class="badge stale">待确认</span>' : '<span class="badge">已确认</span>'}</td>
+      <td class="port-actions">
+        <button class="primary" onclick="api('/api/devices/${p.device_id}/ports/${encodeURIComponent(p.name)}/status',
+          {method:'PUT',body:JSON.stringify({status:'UP'})})">置 UP</button>
+        <button class="danger" onclick="api('/api/devices/${p.device_id}/ports/${encodeURIComponent(p.name)}/status',
+          {method:'PUT',body:JSON.stringify({status:'DOWN'})})">置 DOWN</button>
+        <button class="warn" onclick="api('/api/devices/${p.device_id}/ports/${encodeURIComponent(p.name)}',
+          {method:'DELETE'})">移除端口</button>
+      </td>
+    </tr>`).join("") || '<tr><td colspan="6" style="color:var(--muted)">暂无端口数据</td></tr>';
+}
+
+function renderAlarms(alarms) {
+  $("#alarms").innerHTML = alarms.map(a => {
+    const note = a.status === "CLEARED"
+      ? `${esc(a.close_reason)}${a.recovery_unknown ? " · 恢复时间未知" : ""}`
+      : "未结清";
+    return `
+    <tr class="${a.stale ? "stale-row" : ""}">
+      <td>${esc(a.id)}</td>
+      <td>${esc(a.device_id)}</td>
+      <td>${esc(a.port)}</td>
+      <td class="alarm-${a.status.toLowerCase()}">${esc(a.status)}</td>
+      <td>${fmtTs(a.opened_at)}</td>
+      <td>${fmtTs(a.cleared_at)}</td>
+      <td>${note}</td>
+      <td>${a.stale ? '<span class="badge stale">待确认</span>' : '<span class="badge">已确认</span>'}</td>
+    </tr>`;
+  }).join("") || '<tr><td colspan="8" style="color:var(--muted)">暂无告警</td></tr>';
+}
+
+function renderEvents(events) {
+  $("#events").innerHTML = events.slice(0, 80).map(e =>
+    `<div><span style="color:var(--muted)">${fmtTs(e.ts)}</span>
+      <span class="ev-${esc(e.level)}">[${esc(e.level)}]</span>
+      <span style="color:var(--muted)">${esc(e.device)}</span> ${esc(e.message)}</div>`
+  ).join("");
+}
+
+function render(state) {
+  renderDevices(state.devices);
+  renderPorts(state.ports);
+  renderAlarms(state.alarms);
+  renderEvents(state.events);
+}
+
+function connectSSE() {
+  const dot = $("#conn-dot");
+  const es = new EventSource("/api/stream");
+  es.addEventListener("state", (ev) => render(JSON.parse(ev.data)));
+  es.onopen = () => { dot.textContent = "SSE 已连接"; dot.className = "ok"; };
+  es.onerror = () => { dot.textContent = "SSE 重连中…"; dot.className = "bad"; };
+}
+
+api("/api/state").then(s => s && render(s));
+connectSSE();
+</script>
+</body>
+</html>

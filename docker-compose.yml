@@ -1,0 +1,49 @@
+services:
+  switch1:
+    build: .
+    image: gnmi-fault-demo:latest
+    environment:
+      ROLE: switch
+      SWITCH_NAME: SW1
+      GNMI_PORT: "50051"
+      CONTROL_PORT: "8081"
+      INITIAL_PORTS: "Ethernet1:UP,Ethernet2:UP,Ethernet3:DOWN,Ethernet4:UP"
+      SYNC_DELAY: "0.4"
+    # 仅内部网络暴露；如需从宿主机直接抓 gNMI 包可打开下面两行
+    expose:
+      - "50051"
+      - "8081"
+    restart: unless-stopped
+
+  switch2:
+    build: .
+    image: gnmi-fault-demo:latest
+    environment:
+      ROLE: switch
+      SWITCH_NAME: SW2
+      GNMI_PORT: "50052"
+      CONTROL_PORT: "8082"
+      INITIAL_PORTS: "Ethernet1:UP,Ethernet2:UP,Ethernet3:UP,Ethernet4:DOWN"
+      SYNC_DELAY: "0.4"
+    expose:
+      - "50052"
+      - "8082"
+    restart: unless-stopped
+
+  nms:
+    build: .
+    image: gnmi-fault-demo:latest
+    depends_on:
+      - switch1
+      - switch2
+    environment:
+      ROLE: nms
+      WEB_PORT: "8000"
+      SW1_GNMI: switch1:50051
+      SW2_GNMI: switch2:50052
+      SW1_CONTROL: http://switch1:8081
+      SW2_CONTROL: http://switch2:8082
+      RECONNECT_DELAY: "2"
+    ports:
+      - "8000:8000"
+    restart: unless-stopped

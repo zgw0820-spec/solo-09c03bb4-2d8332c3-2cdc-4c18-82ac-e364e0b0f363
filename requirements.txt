@@ -1,0 +1,6 @@
+fastapi>=0.110
+uvicorn[standard]>=0.29
+grpcio>=1.68
+# app/gen 下的 stub 由 grpcio-tools 1.85 / protoc 7.35 生成，运行时版本不可更低
+protobuf>=7.35.1
+httpx>=0.27
