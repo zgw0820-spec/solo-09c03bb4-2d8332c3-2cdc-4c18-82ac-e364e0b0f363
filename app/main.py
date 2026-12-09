@@ -55,13 +55,23 @@ class NmsApp:
         self.subscribers: Dict[str, GnmiSubscriber] = {}
         self.client: httpx.AsyncClient | None = None
 
-    async def control(self, device_id: str, method: str, path: str, json_body=None):
+    async def control(self, device_id: str, method: str, path: str,
+                      json_body=None, params=None):
         dev = self._device_conf(device_id)
         url = f"{dev['control_url']}{path}"
         try:
-            resp = await self.client.request(method, url, json=json_body, timeout=5.0)
+            resp = await self.client.request(method, url, json=json_body,
+                                             params=params, timeout=5.0)
             resp.raise_for_status()
             return resp.json()
+        except httpx.HTTPStatusError as exc:
+            # 透传交换机侧业务错误（如镜像口不存在、会话无副本可领）
+            detail = exc.response.text
+            try:
+                detail = exc.response.json().get("detail", detail)
+            except ValueError:
+                pass
+            raise HTTPException(status_code=exc.response.status_code, detail=detail) from exc
         except httpx.HTTPError as exc:
             raise HTTPException(status_code=502,
                                 detail=f"交换机控制 API 调用失败：{exc}") from exc
@@ -177,6 +187,40 @@ def reconnect(device_id: str):
         raise HTTPException(status_code=404, detail=f"未知设备 {device_id}")
     sub.trigger_reconnect()
     return {"ok": True, "device": device_id, "reconnect_requested": True}
+
+
+# ---------------------------------------------------------------------- #
+# 上联端口镜像演练（转发给交换机控制 API；未启用演练的交换机返回 404）
+# ---------------------------------------------------------------------- #
+@app.get("/api/devices/{device_id}/mirror")
+async def mirror_state(device_id: str):
+    return await nms.control(device_id, "GET", "/control/mirror")
+
+
+@app.post("/api/devices/{device_id}/mirror/sessions")
+async def mirror_switch(device_id: str, body: dict):
+    mirror_port = (body or {}).get("mirror_port")
+    if not mirror_port:
+        raise HTTPException(status_code=400, detail="缺少 mirror_port")
+    return await nms.control(
+        device_id, "POST", "/control/mirror/sessions",
+        json_body={"mirror_port": mirror_port},
+    )
+
+
+@app.post("/api/devices/{device_id}/mirror/frames")
+async def mirror_send(device_id: str, count: int = 1):
+    count = max(1, min(count, 200))
+    return await nms.control(
+        device_id, "POST", "/control/mirror/frames", params={"count": count},
+    )
+
+
+@app.post("/api/devices/{device_id}/mirror/sessions/{session_id}/claim")
+async def mirror_claim(device_id: str, session_id: str):
+    return await nms.control(
+        device_id, "POST", f"/control/mirror/sessions/{session_id}/claim",
+    )
 
 
 # 静态前端（放在最后，避免覆盖 API 路由）

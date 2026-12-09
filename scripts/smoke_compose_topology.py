@@ -74,6 +74,8 @@ def main() -> int:
         "ROLE": "switch", "SWITCH_NAME": "SW1", "GNMI_PORT": "50051",
         "CONTROL_PORT": "8081", "SYNC_DELAY": "0.4",
         "INITIAL_PORTS": "Ethernet1:UP,Ethernet2:UP,Ethernet3:DOWN,Ethernet4:UP",
+        "MIRROR_ENABLED": "true", "MIRROR_INGRESS": "Ethernet1",
+        "MIRROR_EGRESS": "Ethernet2", "MIRROR_QUEUE_CAPACITY": "8",
     }, "/tmp/smoke_sw1.log")
     start("switch2", {
         "ROLE": "switch", "SWITCH_NAME": "SW2", "GNMI_PORT": "50052",
@@ -217,6 +219,102 @@ def main() -> int:
         with httpx.stream("GET", f"{base}/api/stream", timeout=10.0) as resp:
             first = next(resp.iter_lines())
             check(first.startswith("event: state"), "SSE 推送状态帧")
+
+        # ---------- 9) 上联端口镜像演练 ----------
+        print("\n[9] 上联端口镜像演练：换口 / 队满 / 名额释放")
+        murl = f"{base}/api/devices/sw1/mirror"
+        # 第 7 段把 Ethernet2（镜像业务出口）移除过，先恢复并等待 ON_CHANGE 生效
+        httpx.put(f"{base}/api/devices/sw1/ports/Ethernet2/status",
+                  json={"status": "UP"})
+        # 镜像段需要一个确定的 DOWN 镜像口，把 Ethernet3 置回 DOWN
+        httpx.put(f"{base}/api/devices/sw1/ports/Ethernet3/status",
+                  json={"status": "DOWN"})
+        wait_until(lambda: next(
+            p for p in httpx.get(f"{base}/api/state").json()["ports"]
+            if p["device_id"] == "sw1" and p["name"] == "Ethernet2"
+        )["oper_status"] == "UP", "恢复镜像业务出口 Ethernet2=UP")
+        wait_until(lambda: next(
+            p for p in httpx.get(f"{base}/api/state").json()["ports"]
+            if p["device_id"] == "sw1" and p["name"] == "Ethernet3"
+        )["oper_status"] == "DOWN", "预置镜像口 Ethernet3=DOWN")
+        msnap = httpx.get(murl).json()
+        check(msnap["ingress_port"] == "Ethernet1" and msnap["egress_port"] == "Ethernet2",
+              "SW1 镜像演练已启用，业务入口/出口预置正确")
+        check(msnap["capacity"] == 8 and msnap["pending_used"] == 0,
+              "所有会话共用 8 个待领名额，初始全空闲")
+
+        # 未选镜像口试发：原帧送达出口，但不产生副本
+        r = httpx.post(f"{murl}/frames?count=1").json()
+        check(r["frames"][0]["delivered"] is True
+              and r["frames"][0]["mirror_result"] == "NO_SESSION",
+              "未选镜像口：原帧送达，镜像结果 NO_SESSION")
+
+        # 选 DOWN 口 Ethernet3：副本只丢并给会话记一次丢弃
+        r = httpx.post(f"{murl}/sessions", json={"mirror_port": "Ethernet3"})
+        check(r.status_code == 200, "DOWN 口也可被选为镜像口（试发时才判状态）")
+        sid_down = r.json()["session"]["id"]
+        f = httpx.post(f"{murl}/frames").json()["frames"][0]
+        check(f["mirror_result"] == "PORT_DOWN" and f["session_id"] == sid_down,
+              "镜像口 DOWN：只丢副本，丢弃归属当前会话")
+        check(httpx.get(murl).json()["active_session"]["dropped"] == 1,
+              "所属会话丢弃计数 +1")
+
+        # 换 UP 口 Ethernet4，连试 8 帧灌满名额
+        r = httpx.post(f"{murl}/sessions", json={"mirror_port": "Ethernet4"})
+        sid1 = r.json()["session"]["id"]
+        check(sid1 != sid_down, "换镜像口立即建立新会话")
+        httpx.post(f"{murl}/frames?count=8")
+        msnap = httpx.get(murl).json()
+        check(msnap["pending_used"] == 8 and msnap["pending_free"] == 0,
+              "8 个共用名额全部占满")
+
+        # 队满再发：只丢副本，原帧仍送达
+        f = httpx.post(f"{murl}/frames").json()["frames"][0]
+        check(f["delivered"] is True and f["mirror_result"] == "QUEUE_FULL"
+              and f["session_id"] == sid1, "名额满：丢弃并计入所属会话，原帧不受影响")
+
+        # 队列满也能立即换口；旧会话副本保留
+        r = httpx.post(f"{murl}/sessions", json={"mirror_port": "Ethernet3"})
+        sid2 = r.json()["session"]["id"]
+        check(sid2 != sid1 and httpx.get(murl).json()["pending_used"] == 8,
+              "队满时换口不阻塞，旧会话 8 份副本仍占名额")
+
+        # 换回同一口必须再建新会话
+        r = httpx.post(f"{murl}/sessions", json={"mirror_port": "Ethernet3"})
+        sid3 = r.json()["session"]["id"]
+        check(sid3 != sid2, "换回同一口也建立新会话")
+
+        # 按旧会话领取：逐份释放名额，且只领到旧会话的帧
+        r = httpx.post(f"{murl}/sessions/{sid1}/claim")
+        check(r.status_code == 200 and r.json()["copy"]["session_id"] == sid1
+              and r.json()["state"]["pending_used"] == 7,
+              "按会话领取一份，立即释放一个共用名额")
+        for _ in range(7):
+            rr = httpx.post(f"{murl}/sessions/{sid1}/claim")
+            check(rr.status_code == 200, "旧会话剩余副本逐份领取成功")
+        msnap = httpx.get(murl).json()
+        check(msnap["pending_used"] == 0 and msnap["pending_free"] == 8,
+              "旧会话 8 份全部领完，名额全部释放")
+        check(httpx.post(f"{murl}/sessions/{sid1}/claim").status_code == 409,
+              "会话无副本可领返回 409")
+        check(httpx.post(f"{murl}/sessions/ghost/claim").status_code == 404,
+              "未知会话领取返回 404")
+
+        # 入口 DOWN 时试发：原帧不送达，也不产生镜像
+        httpx.put(f"{base}/api/devices/sw1/ports/Ethernet1/status",
+                  json={"status": "DOWN"})
+        f = httpx.post(f"{murl}/frames").json()["frames"][0]
+        check(f["delivered"] is False and f["delivery_result"] == "INGRESS_DOWN"
+              and f["mirror_result"] is None, "业务入口 DOWN：原帧不送达、无镜像副本")
+        httpx.put(f"{base}/api/devices/sw1/ports/Ethernet1/status",
+                  json={"status": "UP"})
+        f = httpx.post(f"{murl}/frames").json()["frames"][0]
+        check(f["delivered"] is True and f["session_id"] == sid3,
+              "端口恢复后试发恢复，镜像归属当前会话")
+
+        # SW2 未启用镜像演练 -> 404
+        check(httpx.get(f"{base}/api/devices/sw2/mirror").status_code == 404,
+              "未启用镜像演练的交换机返回 404")
 
     finally:
         print("\n[teardown] 停止三个进程")

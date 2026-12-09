@@ -60,6 +60,24 @@
   .legend { color: var(--muted); font-size: 12px; margin-top: 8px; }
   #conn-dot { position: fixed; right: 16px; top: 16px; font-size: 12px; color: var(--muted); }
   #conn-dot.ok { color: var(--up); } #conn-dot.bad { color: var(--down); }
+  .mirror-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+  .kv { display: flex; justify-content: space-between; gap: 8px; font-size: 13px;
+        padding: 4px 0; border-bottom: 1px dashed var(--line); }
+  .kv:last-child { border-bottom: none; }
+  .kv .k { color: var(--muted); }
+  .slot-bar { display: flex; gap: 4px; margin: 8px 0; }
+  .slot { width: 26px; height: 22px; border-radius: 4px; background: #334155;
+          display: flex; align-items: center; justify-content: center;
+          font-size: 11px; color: var(--muted); }
+  .slot.used { background: #2563eb; color: #fff; }
+  .mono { font-family: ui-monospace, monospace; }
+  .m-queued { color: var(--info); font-weight: 700; }
+  .m-dropped { color: var(--down); font-weight: 700; }
+  .m-delivered { color: var(--up); font-weight: 700; }
+  .m-blocked { color: var(--warn); font-weight: 700; }
+  select { background: #334155; color: var(--text); border: 1px solid #475569;
+           border-radius: 6px; padding: 6px 10px; font-size: 13px; }
+  .mirror-hint { color: var(--muted); font-size: 12px; margin: 6px 0 0; line-height: 1.6; }
 </style>
 </head>
 <body>
@@ -74,6 +92,11 @@
   <section>
     <h2>设备状态与故障注入</h2>
     <div id="devices" class="grid2"></div>
+  </section>
+
+  <section>
+    <h2>上联端口镜像演练（SW1：预置业务入口 → 业务出口，按会话领取镜像副本，全会话共用 8 个待领名额）</h2>
+    <div id="mirror" class="card"><div class="mirror-hint">镜像演练状态加载中…</div></div>
   </section>
 
   <section>
@@ -207,16 +230,215 @@ function render(state) {
   renderEvents(state.events);
 }
 
-function connectSSE() {
-  const dot = $("#conn-dot");
-  const es = new EventSource("/api/stream");
-  es.addEventListener("state", (ev) => render(JSON.parse(ev.data)));
-  es.onopen = () => { dot.textContent = "SSE 已连接"; dot.className = "ok"; };
-  es.onerror = () => { dot.textContent = "SSE 重连中…"; dot.className = "bad"; };
+// ---------------------------------------------------------------------- //
+// 上联端口镜像演练（独立轮询，操作后立即刷新；SSE 只覆盖网管自身状态）
+// ---------------------------------------------------------------------- //
+const MIRROR_DEVICE = "sw1";
+let mirrorPorts = [];
+let mirrorLastError = "";
+
+function mirrorBadge(up) {
+  return up ? '<span class="badge up">UP</span>' : '<span class="badge down">DOWN</span>';
 }
 
-api("/api/state").then(s => s && render(s));
+function mirrorResultLabel(r) {
+  const map = {
+    QUEUED: ["入队待领", "m-queued"],
+    PORT_DOWN: ["镜像口 DOWN 丢弃", "m-dropped"],
+    QUEUE_FULL: ["名额已满丢弃", "m-dropped"],
+    NO_SESSION: ["未选镜像口", "m-blocked"],
+  };
+  const [text, cls] = map[r] || [r, ""];
+  return `<span class="${cls}">${esc(text)}</span>`;
+}
+
+function deliveryLabel(r) {
+  const map = {
+    DELIVERED: ["出口实收", "m-delivered"],
+    INGRESS_DOWN: ["入口 DOWN 未送达", "m-blocked"],
+    EGRESS_DOWN: ["出口 DOWN 未送达", "m-blocked"],
+  };
+  const [text, cls] = map[r] || [r, ""];
+  return `<span class="${cls}">${esc(text)}</span>`;
+}
+
+async function mirrorAction(path, opts = {}) {
+  const resp = await fetch(path, {
+    headers: { "Content-Type": "application/json" }, ...opts,
+  });
+  if (!resp.ok) {
+    const detail = (await resp.json().catch(() => ({}))).detail || resp.statusText;
+    alert("镜像演练操作失败：" + detail);
+    return null;
+  }
+  return resp.json();
+}
+
+async function mirrorSwitch() {
+  const sel = $("#mirror-port-select");
+  if (!sel || !sel.value) { alert("请先选择镜像口"); return; }
+  const r = await mirrorAction(`/api/devices/${MIRROR_DEVICE}/mirror/sessions`, {
+    method: "POST", body: JSON.stringify({ mirror_port: sel.value }),
+  });
+  if (r) refreshMirror();
+}
+
+async function mirrorSend(count) {
+  const r = await mirrorAction(
+    `/api/devices/${MIRROR_DEVICE}/mirror/frames?count=${count}`, { method: "POST" });
+  if (r) { refreshMirror(); refreshState(); }
+}
+
+async function mirrorClaim(sessionId) {
+  const r = await mirrorAction(
+    `/api/devices/${MIRROR_DEVICE}/mirror/sessions/${sessionId}/claim`,
+    { method: "POST" });
+  if (r) { refreshMirror(); refreshState(); }
+}
+
+function renderMirror(m) {
+  const active = m.active_session;
+  const used = m.pending_used, cap = m.capacity;
+  let slots = "";
+  for (let i = 0; i < cap; i++) {
+    slots += `<span class="slot ${i < used ? "used" : ""}">${i < used ? "占" : "空"}</span>`;
+  }
+
+  const portOptions = mirrorPorts.map(p =>
+    `<option value="${esc(p.name)}" ${active && active.mirror_port === p.name ? "selected" : ""}>
+      ${esc(p.name)}（${esc(p.oper_status)}）</option>`).join("");
+
+  const sessionsRows = m.sessions.map(s => `
+    <tr>
+      <td class="mono">${esc(s.id)}</td>
+      <td>${esc(s.mirror_port)}</td>
+      <td>${s.active ? '<span class="badge up">当前</span>' : '<span class="badge">已停用</span>'}</td>
+      <td>${s.queued}</td><td>${s.claimed}</td>
+      <td class="m-dropped">${s.dropped}${s.last_drop_reason ? "（" + esc(s.last_drop_reason) + "）" : ""}</td>
+      <td>${fmtTs(s.created_at)}</td>
+      <td>${s.active
+        ? `<button class="primary" onclick="mirrorClaim('${esc(s.id)}')">按会话领取一份</button>`
+        : `<button onclick="mirrorClaim('${esc(s.id)}')">领取旧会话副本</button>`}</td>
+    </tr>`).join("")
+    || '<tr><td colspan="8" style="color:var(--muted)">尚未建立镜像会话</td></tr>';
+
+  const pendingRows = m.pending_copies.map(c => `
+    <tr><td class="mono">${esc(c.frame_id)}</td><td class="mono">${esc(c.session_id)}</td>
+    <td>${esc(c.mirror_port)}</td><td>${fmtTs(c.enqueued_at)}</td></tr>`).join("")
+    || '<tr><td colspan="4" style="color:var(--muted)">暂无待领副本</td></tr>';
+
+  const egressRows = m.egress_received.slice(0, 12).map(f => `
+    <tr><td class="mono">${esc(f.frame_id)}</td><td>${fmtTs(f.sent_at)}</td>
+    <td>${esc(f.ingress_port)} → ${esc(f.egress_port)}</td></tr>`).join("")
+    || '<tr><td colspan="3" style="color:var(--muted)">业务出口暂无实收记录</td></tr>';
+
+  const frameRows = m.frames.slice(0, 12).map(f => `
+    <tr>
+      <td class="mono">${esc(f.frame_id)}</td>
+      <td>${deliveryLabel(f.delivery_result)}</td>
+      <td>${f.mirror_result ? mirrorResultLabel(f.mirror_result) : "—"}</td>
+      <td class="mono">${f.session_id ? esc(f.session_id) : "—"}</td>
+      <td>${f.mirror_port ? esc(f.mirror_port) : "—"}</td>
+      <td>${fmtTs(f.sent_at)}</td>
+    </tr>`).join("");
+
+  $("#mirror").innerHTML = `
+    <div class="mirror-grid">
+      <div>
+        <h2 style="margin-bottom:8px">业务端口与名额</h2>
+        <div class="kv"><span class="k">业务入口</span>
+          <span>${esc(m.ingress_port)} ${mirrorBadge(m.ingress_up)}</span></div>
+        <div class="kv"><span class="k">业务出口</span>
+          <span>${esc(m.egress_port)} ${mirrorBadge(m.egress_up)}</span></div>
+        <div class="kv"><span class="k">已试发帧数 / 下一编号</span>
+          <span class="mono">${m.total_sent} / F-${String(m.next_seq).padStart(6, "0")}</span></div>
+        <div class="kv"><span class="k">待领名额（所有会话共用）</span>
+          <span><b class="m-queued">${used}</b> / ${cap}，空闲 ${m.pending_free}</span></div>
+        <div class="slot-bar">${slots}</div>
+        <p class="mirror-hint">
+          试发时按交换机实际端口状态判断：业务入口与出口均 UP 才向出口送达一份原帧，
+          同时尝试投递镜像副本；镜像口 DOWN 或名额满时只丢该副本并给所属会话记一次丢弃。
+        </p>
+      </div>
+      <div>
+        <h2 style="margin-bottom:8px">镜像口 / 会话</h2>
+        <div class="kv"><span class="k">当前镜像口</span>
+          <span>${active ? esc(active.mirror_port) + "（会话 " + esc(active.id) + "）" : "未选择"}</span></div>
+        <div class="btns" style="margin:8px 0">
+          <select id="mirror-port-select" title="选择镜像口">${portOptions}</select>
+          <button class="primary" onclick="mirrorSwitch()">换镜像口（建新会话）</button>
+        </div>
+        <div class="btns">
+          <button class="primary" onclick="mirrorSend(1)">试发 1 帧（带编号）</button>
+          <button class="warn" onclick="mirrorSend(10)">连试 10 帧（灌满名额演练）</button>
+        </div>
+        <p class="mirror-hint">
+          队列已满也能立即换镜像口；换回同一口必须建立新会话；
+          旧会话停用后其待领副本仍归原会话，可继续领取，领取一份即释放一个名额。
+        </p>
+      </div>
+    </div>
+
+    <h2 style="margin:14px 0 8px">镜像会话（按会话统计入队 / 领取 / 丢弃）</h2>
+    <table>
+      <thead><tr><th>会话 ID</th><th>镜像口</th><th>状态</th><th>累计入队</th>
+        <th>已领取</th><th>丢弃</th><th>建立时间</th><th>领取</th></tr></thead>
+      <tbody>${sessionsRows}</tbody>
+    </table>
+
+    <div class="mirror-grid" style="margin-top:12px">
+      <div>
+        <h2 style="margin-bottom:8px">待领取副本（全局 ${used}/${cap} 名额）</h2>
+        <table><thead><tr><th>帧编号</th><th>所属会话</th><th>镜像口</th><th>入队时间</th></tr></thead>
+        <tbody>${pendingRows}</tbody></table>
+      </div>
+      <div>
+        <h2 style="margin-bottom:8px">业务出口实收记录（仅入口+出口均 UP 的原帧）</h2>
+        <table><thead><tr><th>帧编号</th><th>时间</th><th>路径</th></tr></thead>
+        <tbody>${egressRows}</tbody></table>
+      </div>
+    </div>
+
+    <h2 style="margin:14px 0 8px">最近试发明细（每帧的镜像去向、入队或丢弃均归同一会话）</h2>
+    <table>
+      <thead><tr><th>帧编号</th><th>原帧送达</th><th>镜像副本结果</th>
+        <th>所属会话</th><th>镜像口</th><th>时间</th></tr></thead>
+      <tbody>${frameRows}</tbody>
+    </table>`;
+}
+
+async function refreshMirror() {
+  try {
+    const [stateResp, mirrorResp] = await Promise.all([
+      fetch("/api/state"),
+      fetch(`/api/devices/${MIRROR_DEVICE}/mirror`),
+    ]);
+    const state = await stateResp.json();
+    mirrorPorts = state.ports.filter(p => p.device_id === MIRROR_DEVICE);
+    if (!mirrorResp.ok) {
+      const detail = (await mirrorResp.json().catch(() => ({}))).detail || mirrorResp.statusText;
+      $("#mirror").innerHTML = `<div class="mirror-hint">镜像演练未启用：${esc(detail)}</div>`;
+      return;
+    }
+    renderMirror(await mirrorResp.json());
+    mirrorLastError = "";
+  } catch (err) {
+    if (!mirrorLastError) {
+      mirrorLastError = String(err);
+      $("#mirror").innerHTML = '<div class="mirror-hint">镜像演练状态暂时不可用，将自动重试…</div>';
+    }
+  }
+}
+
+async function refreshState() {
+  const s = await api("/api/state");
+  if (s) render(s);
+}
+
 connectSSE();
+api("/api/state").then(s => s && render(s));
+refreshMirror();
+setInterval(refreshMirror, 1500);
 </script>
 </body>
 </html>

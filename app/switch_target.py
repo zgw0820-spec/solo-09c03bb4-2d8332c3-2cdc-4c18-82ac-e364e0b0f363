@@ -20,13 +20,15 @@ from pydantic import BaseModel, Field
 
 from gen.gnmi import gnmi_pb2, gnmi_pb2_grpc
 from . import gnmi_codec
+from .mirror import MirrorEngine, MirrorError
 
 logger = logging.getLogger("switch")
 
 
 class SwitchState:
     def __init__(self, name: str, initial: Dict[str, str],
-                 sync_delay: float, mid_sync_break: bool = False) -> None:
+                 sync_delay: float, mid_sync_break: bool = False,
+                 mirror_conf: Optional[dict] = None) -> None:
         self.name = name
         self._lock = threading.RLock()
         self._statuses: Dict[str, str] = dict(initial)
@@ -39,6 +41,27 @@ class SwitchState:
         self._removed: Set[str] = set()
         # 必须持久持有 grpc server，否则被 GC 回收会静默关闭监听套接字
         self.grpc_server: Optional[grpc.Server] = None
+        # 上联端口镜像演练引擎（可选，与本状态共用同一把锁）
+        self.mirror: Optional[MirrorEngine] = None
+        if mirror_conf:
+            self.mirror = MirrorEngine(
+                state=self,
+                ingress_port=mirror_conf["ingress_port"],
+                egress_port=mirror_conf["egress_port"],
+                capacity=int(mirror_conf.get("capacity", 8)),
+                lock=self._lock,
+            )
+
+    # ------------------------------------------------------------------ #
+    # 端口实际状态（镜像演练据此判断；已移除/未知端口一律视为 DOWN）
+    # ------------------------------------------------------------------ #
+    def has_port(self, port: str) -> bool:
+        with self._lock:
+            return port in self._statuses and port not in self._removed
+
+    def is_port_up(self, port: str) -> bool:
+        with self._lock:
+            return port not in self._removed and self._statuses.get(port) == "UP"
 
     # ------------------------------------------------------------------ #
     def add_subscriber(self) -> "queue.Queue[gnmi_pb2.SubscribeResponse]":
@@ -207,8 +230,20 @@ class PortControl(BaseModel):
     status: str = Field(..., pattern="^(UP|DOWN)$")
 
 
+class MirrorSwitchBody(BaseModel):
+    mirror_port: str = Field(..., min_length=1, max_length=64)
+
+
 def build_control_app(state: SwitchState) -> FastAPI:
     app = FastAPI(title=f"样例交换机控制 API - {state.name}")
+
+    # 镜像演练业务错误统一映射为对应 HTTP 状态码
+    @app.exception_handler(MirrorError)
+    async def _mirror_error_handler(request, exc: MirrorError):
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse(status_code=exc.status_code,
+                            content={"detail": exc.detail})
 
     @app.get("/control/state")
     def get_state():
@@ -234,6 +269,38 @@ def build_control_app(state: SwitchState) -> FastAPI:
         state.arm_mid_sync_break()
         state.drop_all("为演示同步中途断开，先踢掉现有订阅")
         return {"ok": True, "armed": True}
+
+    # ------------------------------------------------------------------ #
+    # 上联端口镜像演练（仅在启用了镜像引擎的交换机上存在）
+    # ------------------------------------------------------------------ #
+    def _require_mirror() -> MirrorEngine:
+        if state.mirror is None:
+            raise MirrorError(404, f"交换机 {state.name} 未启用端口镜像演练")
+        return state.mirror
+
+    @app.get("/control/mirror")
+    def mirror_state():
+        mirror = _require_mirror()
+        return mirror.snapshot()
+
+    @app.post("/control/mirror/sessions")
+    def mirror_switch(body: MirrorSwitchBody):
+        mirror = _require_mirror()
+        session = mirror.switch_port(body.mirror_port)
+        return {"ok": True, "session": session.to_dict()}
+
+    @app.post("/control/mirror/frames")
+    def mirror_send(count: int = 1):
+        mirror = _require_mirror()
+        records = mirror.send_frames(count)
+        return {"ok": True, "count": len(records),
+                "frames": [r.to_dict() for r in records]}
+
+    @app.post("/control/mirror/sessions/{session_id}/claim")
+    def mirror_claim(session_id: str):
+        mirror = _require_mirror()
+        copy = mirror.claim_copy(session_id)
+        return {"ok": True, "copy": copy.to_dict(), "state": mirror.snapshot()}
 
     return app
 

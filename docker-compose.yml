@@ -9,6 +9,11 @@ services:
       CONTROL_PORT: "8081"
       INITIAL_PORTS: "Ethernet1:UP,Ethernet2:UP,Ethernet3:DOWN,Ethernet4:UP"
       SYNC_DELAY: "0.4"
+      # 上联端口镜像演练：业务入口 Ethernet1 / 业务出口 Ethernet2，全会话共用 8 名额
+      MIRROR_ENABLED: "true"
+      MIRROR_INGRESS: "Ethernet1"
+      MIRROR_EGRESS: "Ethernet2"
+      MIRROR_QUEUE_CAPACITY: "8"
     # 仅内部网络暴露；如需从宿主机直接抓 gNMI 包可打开下面两行
     expose:
       - "50051"

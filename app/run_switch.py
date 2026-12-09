@@ -35,7 +35,22 @@ def main() -> None:
     sync_delay = float(os.getenv("SYNC_DELAY", "0.4"))
     mid_sync_break = os.getenv("MID_SYNC_BREAK", "false").lower() == "true"
 
-    state = SwitchState(name, initial, sync_delay, mid_sync_break=mid_sync_break)
+    # 端口镜像演练：MIRROR_ENABLED=true 时启用，业务入口/出口与名额可配置
+    mirror_conf = None
+    if os.getenv("MIRROR_ENABLED", "false").lower() == "true":
+        mirror_conf = {
+            "ingress_port": os.getenv("MIRROR_INGRESS", "Ethernet1"),
+            "egress_port": os.getenv("MIRROR_EGRESS", "Ethernet2"),
+            "capacity": int(os.getenv("MIRROR_QUEUE_CAPACITY", "8")),
+        }
+        logging.getLogger("switch").info(
+            "端口镜像演练已启用：业务入口 %s / 业务出口 %s / 共用待领名额 %s",
+            mirror_conf["ingress_port"], mirror_conf["egress_port"],
+            mirror_conf["capacity"],
+        )
+
+    state = SwitchState(name, initial, sync_delay,
+                        mid_sync_break=mid_sync_break, mirror_conf=mirror_conf)
     serve_grpc(state, grpc_port)
 
     control_app = build_control_app(state)
